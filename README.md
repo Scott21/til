@@ -11,18 +11,19 @@ identifiers are scrubbed; the shape of each pattern is what's portable.
 
 ## Index
 
-- [**Shipping iOS to TestFlight from GitHub Actions**](./github-to-testflight.md) —
-  an opinionated, solo-developer-friendly pattern for `git push main` → signed
-  TestFlight build, no local Mac required for the build itself. **Part 1** is
-  the foundational pipeline: the two-repo split for signing material, Fastlane
-  Match, the deploy / bootstrap / credential-check workflows, the Xcode build
-  settings that aren't optional, and the real errors you'll hit on the way
-  through. **Part 2** is an optional cost-cutting layer: route CI to your own
-  Mac when it's available and fall back to GitHub-hosted automatically when
-  it isn't, via a tiny preflight chooser job. A sidebar in Part 1 also covers
-  a structured PR-failure-comment shape that lets a CI bot or LLM agent read
-  test failures from the GitHub API without anyone copy-pasting from the
-  Actions UI.
+- [**Shipping iOS from GitHub to TestFlight with Xcode Cloud**](./github-to-testflight.md) —
+  build `main` on request, not on every merge, with no Mac and no Apple credentials outside
+  Apple. A verify lane (archive only) and a ship lane (archive and upload to internal TestFlight)
+  each start on their own branch prefix; a tiny build-request commit is the trigger, a post-clone
+  guard makes sure only `main`'s exact code ever builds, and the result comes back to GitHub as a
+  check run and commit status, so a person or a coding agent can read it with `gh api`. Covers the
+  one-time App Store Connect setup, the two workflows, the three repo files, reading results, and
+  the gotchas.
+- [**Shipping iOS to TestFlight from GitHub Actions**](./github-to-testflight-fastlane.md)
+  *(historical)* — the earlier flow this replaced: GitHub Actions runners, fastlane Match signing
+  from a separate certs repo, an optional self-hosted Mac with automatic fallback, and
+  agent-readable PR failure comments. Still useful if you need manual signing or Actions-based
+  builds.
 
 ## License
 

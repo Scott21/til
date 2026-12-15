@@ -4,23 +4,34 @@
 internal TestFlight with Xcode Cloud, with no Mac of your own in the loop. Merging to `main` builds
 nothing. A build happens only when someone (a person or a coding agent) asks for one, and the ask is
 a single `git push` of a tiny "build request" commit to a dedicated branch. Two lanes share that
-mechanism: a **verify** lane that proves `main` archives cleanly and uploads nothing, and a **ship**
-lane that archives and uploads to internal TestFlight. A post-clone guard makes sure only `main`'s
-exact code is ever built, and the pass/fail result comes back to GitHub, so whoever asked can read
-it with the GitHub API instead of signing in to App Store Connect.
+mechanism: a **verify** lane that archives `main` and uploads nothing, and a **ship** lane that
+archives and uploads to internal TestFlight. The pass/fail result comes back to GitHub, so whoever
+asked can read it with the GitHub API instead of signing in to App Store Connect.
 
 **Why it's shaped this way.** The whole loop (code, review, merge, build, ship) runs from a browser
 or a cloud coding agent. The agent can push to GitHub and read the GitHub API; it holds no Apple
-credentials, no signing material and no Mac. Every Apple-side secret lives in Apple's own service,
-and the only lever a pusher has is "build `main` now". That keeps the blast radius small enough to
-hand the lever to an agent.
+credentials, no signing material and no Mac. Every Apple-side secret lives in Apple's own service. A
+build branch should differ from `main` only in the request file, and a guard fails any build where it
+doesn't. The guard stops accidents; who may push build branches is the real control.
 
 **Supersedes** the earlier [GitHub Actions + fastlane Match flow](./github-to-testflight-fastlane.md),
-kept as history. [What changed](#what-changed-from-the-github-actions--fastlane-flow) summarizes the
-differences.
+kept as history. [Migrating from fastlane](#migrating-from-the-github-actions--fastlane-flow) covers
+the differences.
 
-**Last verified in December 2026** against Xcode 27.2 on Xcode Cloud, with two apps in two
-repositories shipping this way. Apple renames buttons; the shape of the pattern doesn't move.
+**Last verified in December 2026** against Xcode 27.2 on Xcode Cloud: about 25 builds over three
+weeks, three failures, all of them compile errors. Apple renames buttons; the shape of the pattern
+doesn't move.
+
+## The pattern in five steps
+
+1. Two Xcode Cloud workflows start on branch prefixes: `xc-verify-*` archives, `xc-ship-*` archives
+   and uploads to internal TestFlight. Nothing starts on `main`.
+2. A post-clone script fails any build whose files differ from `main` outside one request file.
+3. To ask for a build, a script on a build branch merges `main`, rewrites the request file, commits
+   and pushes. The push starts the build; the script returns at once.
+4. Xcode Cloud posts a check run and a commit status on that request commit.
+5. Read pass or fail from GitHub and stop. A failure is fixed by a normal PR to `main` and a new
+   request.
 
 ---
 
@@ -28,70 +39,45 @@ repositories shipping this way. Apple renames buttons; the shape of the pattern 
 
 **Part 1 — The pattern**
 
-1. [What changed from the GitHub Actions + fastlane flow](#what-changed-from-the-github-actions--fastlane-flow)
-2. [When this pattern fits (and when it doesn't)](#when-this-pattern-fits-and-when-it-doesnt)
-3. [Architecture](#architecture)
-4. [The rules the pattern enforces](#the-rules-the-pattern-enforces)
+1. [When this pattern fits (and when it doesn't)](#when-this-pattern-fits-and-when-it-doesnt)
+2. [Architecture and rules](#architecture-and-rules)
 
 **Part 2 — One-time setup**
 
-5. [Prerequisites](#prerequisites)
-6. [Connect the repository to Xcode Cloud](#connect-the-repository-to-xcode-cloud)
-7. [Signing and Xcode project settings](#signing-and-xcode-project-settings)
-8. [The two workflows](#the-two-workflows)
-9. [Choosing branch prefixes](#choosing-branch-prefixes)
+3. [Prerequisites](#prerequisites)
+4. [Connect the repository to Xcode Cloud](#connect-the-repository-to-xcode-cloud)
+5. [Signing and Xcode project settings](#signing-and-xcode-project-settings)
+6. [The two workflows](#the-two-workflows)
 
 **Part 3 — The repository files**
 
-10. [`ci_scripts/ci_post_clone.sh` — the guard](#ci_scriptsci_post_clonesh--the-guard)
-11. [`ci_scripts/build-request.txt` — the request file](#ci_scriptsbuild-requesttxt--the-request-file)
-12. [`scripts/ship.sh` — the trigger](#scriptsshipsh--the-trigger)
+7. [`ci_scripts/ci_post_clone.sh` — the guard](#ci_scriptsci_post_clonesh--the-guard)
+8. [`ci_scripts/build-request.txt` — the request file](#ci_scriptsbuild-requesttxt--the-request-file)
+9. [`scripts/ship.sh` — the trigger](#scriptsshipsh--the-trigger)
 
 **Part 4 — Running it**
 
-13. [Asking for a build](#asking-for-a-build)
-14. [Reading the result from GitHub](#reading-the-result-from-github)
-15. [When a build fails](#when-a-build-fails)
+10. [Asking for a build](#asking-for-a-build)
+11. [Reading the result from GitHub](#reading-the-result-from-github)
+12. [When a build fails](#when-a-build-fails)
 
-**Part 5 — Limits and gotchas**
+**Part 5 — What running it taught us**
 
-16. [Gotchas — real errors you will hit, with fixes](#gotchas--real-errors-you-will-hit-with-fixes)
-17. [Limits of the design](#limits-of-the-design)
-18. [Cost](#cost)
+13. [Lessons from the first 25 builds](#lessons-from-the-first-25-builds)
+14. [Failure catalogue](#failure-catalogue)
+15. [Limits of the design](#limits-of-the-design)
+16. [Cost](#cost)
 
 **Appendix**
 
-19. [Multi-app pattern](#multi-app-pattern)
-20. [Extension points](#extension-points)
-21. [References](#references)
+17. [Migrating from the GitHub Actions + fastlane flow](#migrating-from-the-github-actions--fastlane-flow)
+18. [Several apps, and vendored packages](#several-apps-and-vendored-packages)
+19. [Extension points](#extension-points)
+20. [References](#references)
 
 ---
 
 # Part 1 — The pattern
-
-## What changed from the GitHub Actions + fastlane flow
-
-| | Old flow (GitHub Actions + fastlane) | This flow (Xcode Cloud) |
-|---|---|---|
-| Build machine | GitHub-hosted macOS runner, optionally a self-hosted Mac with a fallback chooser | Apple's Xcode Cloud machines; no runner of your own |
-| Signing | Manual signing, fastlane Match, a second private repo of encrypted certificates, a deploy key, a Match password | Automatic, cloud-managed signing; no certificates or profiles leave Apple |
-| Apple credentials in GitHub | App Store Connect API key, issuer ID and `.p8` as Actions secrets | None |
-| What starts a build | Every push to `main` | An explicit build request pushed to a dedicated branch; merges build nothing |
-| Build number | fastlane reads the latest TestFlight number and adds one | Xcode Cloud's own counter |
-| Workflow definition | `.github/workflows/*.yml` in the repo | Two workflows in App Store Connect, plus `ci_scripts/` in the repo |
-| Result | GitHub Actions run | Xcode Cloud check run and commit status on the request commit |
-| Tooling to keep current | Ruby, Bundler, fastlane, pinned action SHAs, runner image, Xcode pin | The Xcode version selected in each workflow |
-
-Why move: the old flow worked, but almost all of its moving parts existed to get Apple credentials
-safely onto a machine Apple doesn't run. Xcode Cloud already holds them. Deleting the certs repo,
-the Match password, the API key secrets, the runner and the Ruby toolchain removed most of what could
-break or leak. Building only on request, instead of on every merge, also stopped spending TestFlight
-uploads and build minutes on commits nobody was going to install.
-
-What carried over unchanged: the [Xcode project settings](#signing-and-xcode-project-settings) that
-App Store Connect validates on upload, and the habit of reading results from the GitHub API.
-
----
 
 ## When this pattern fits (and when it doesn't)
 
@@ -108,16 +94,15 @@ App Store Connect validates on upload, and the habit of reading results from the
 - External TestFlight or App Store submission on every build: Apple requires a clean build for
   external distribution, and Beta App Review adds a human step. The pattern extends to it, but the
   defaults here are tuned for internal builds.
-- Heavy test suites you want run on every pull request: add a separate PR workflow (see
-  [Extension points](#extension-points)) rather than bolting tests onto the ship lane.
+- Teams that want every pull request compiled for Apple platforms before merge: add a PR workflow
+  (see [Extension points](#extension-points)). Without one, the archive is your first Apple compiler,
+  and [that has a cost](#lessons-from-the-first-25-builds).
 - Build steps that need `sudo`, a GPU, a private network or long-lived caches you control: Xcode
   Cloud scripts can't get administrator rights, and the machine is temporary.
-- Several apps in one repository: possible, but the guard and request file below assume one app per
-  repository. See the [multi-app pattern](#multi-app-pattern).
 
 ---
 
-## Architecture
+## Architecture and rules
 
 ```mermaid
 flowchart LR
@@ -145,36 +130,26 @@ flowchart LR
     class xcc,guard,tf apple
 ```
 
-Key properties:
+These are the rules; everything in Parts 2–4 exists to make them true.
 
-- **Nothing on the GitHub side holds an Apple secret.** Xcode Cloud reads the repository through
-  its GitHub app; signing, upload and distribution all happen inside Apple's service.
-- **The only thing a pusher can do is "build `main` now".** A build branch may differ from `main` in
-  exactly one file, the request file, and the guard fails any build where that isn't true.
-- **Merges are cheap; builds are deliberate.** Merging to `main` starts nothing. Each build is one
-  request commit, so every build is attributable to an ask, a time and an exact `main` commit.
-- **Results come back where the asker already is.** Xcode Cloud posts a check run and a commit
-  status on the request commit, readable with `gh api` and no App Store Connect sign-in.
-
----
-
-## The rules the pattern enforces
-
-These are the invariants; everything in Parts 2–4 exists to make them true.
-
-1. **Only `main` ships.** Code reaches a build only after it merges to `main` through your normal
-   review. A build branch is `main` plus a request file and nothing else.
-2. **Merges don't build.** No workflow starts on `main` changes. Builds start only on pushes to
+1. **Nothing on the GitHub side holds an Apple secret.** Xcode Cloud reads the repository through
+   its GitHub app; signing, upload and distribution all happen inside Apple's service.
+2. **Only `main` ships.** Code reaches a build only after it merges to `main` through your normal
+   review. A build branch is `main` plus a request file and nothing else, and the guard fails any
+   build where that isn't true.
+3. **Merges don't build.** No workflow starts on `main` changes. Builds start only on pushes to
    branches with a build prefix.
-3. **One prefix per lane.** Pushes to `xc-verify-*` start the Verify workflow (archive only, no
+4. **One prefix per lane.** Pushes to `xc-verify-*` start the Verify workflow (archive only, no
    upload); pushes to `xc-ship-*` start the Ship workflow (archive and upload to internal
    TestFlight).
-4. **Every request is a new commit.** The trigger script rewrites the request file each time, so
-   every ask is a real push that Xcode Cloud sees, even when `main` hasn't moved.
-5. **Only dedicated build sessions use the build prefixes.** Coding sessions and feature branches
+5. **Every request is a new commit.** The trigger rewrites the request file each time, so every ask
+   is a real push that Xcode Cloud sees, even when `main` hasn't moved, and every build is
+   attributable to an ask, a time and an exact `main` commit.
+6. **Only dedicated build sessions use the build prefixes.** Coding sessions and feature branches
    never do, so a routine push can never start a build by accident.
-6. **The trigger never waits.** It pushes and returns. The result is read later from GitHub.
-7. **Fix forward.** A failed build is fixed by a normal PR to `main`, then a new request.
+7. **The trigger never waits.** It pushes and returns. The result is read later from GitHub, where
+   the asker already is.
+8. **Fix forward.** A failed build is fixed by a normal PR to `main`, then a new request.
 
 ---
 
@@ -184,15 +159,16 @@ These are the invariants; everything in Parts 2–4 exists to make them true.
 
 1. **Apple Developer Program membership.** It includes a monthly allowance of Xcode Cloud compute
    hours (see [Cost](#cost)).
-2. **An app record in App Store Connect** for each bundle ID. Xcode Cloud won't create it for you
-   (see [Gotchas](#gotchas--real-errors-you-will-hit-with-fixes)).
+2. **An app record in App Store Connect** for each bundle ID. Create it before the first ship
+   (**Apps → +**, exact bundle ID).
 3. **The app's repository on GitHub**, with `main` as the default branch and branch protection that
-   requires a pull request to change `main`. Nothing else here needs special GitHub settings.
+   requires a pull request to change `main`. Consider a ruleset that limits who can create or push
+   branches under the build prefixes; that, not the guard, is what decides who can start a build.
 4. **A Mac with Xcode, once.** Apple requires the first Xcode Cloud setup for a project to happen in
    Xcode. After the first build you manage everything in App Store Connect from any browser.
 5. **An internal tester group** in TestFlight with the Apple IDs that should receive builds. If the
-   Apple ID on your phone isn't the one that owns the developer account, invite it to the team and
-   add it to the group.
+   Apple ID on your phone isn't the one that owns the developer account, invite it to the team in
+   **Users and Access** and add it to the group.
 6. **`gh`** (the GitHub CLI) wherever you'll read results, or any other way to call the GitHub REST
    API.
 
@@ -214,27 +190,28 @@ If your project depends on other private repositories (Swift packages, submodule
 you to grant access to each one, during setup or when a build first fails to fetch it. Grant it the
 same way, through the Xcode Cloud GitHub app.
 
+**Coming from another build system?** Xcode Cloud's build numbers start at 1. If you keep the same
+marketing version and already uploaded builds under it, a reused number is rejected. Set the next
+build number in the product's Xcode Cloud settings (Build Number; needs the Admin or App Manager
+role) above your highest, or bump the version.
+
 ---
 
 ## Signing and Xcode project settings
 
 **Signing: let Xcode Cloud do it.** Use automatic signing for the Release configuration
 (`CODE_SIGN_STYLE = Automatic`, your `DEVELOPMENT_TEAM` set). Xcode Cloud uses cloud-managed
-certificates and creates the App Store provisioning profile itself during the archive's export. You
-keep no certificates, no `.p8` and no profiles anywhere. When you add a new signable target (a
-widget, an extension), register its App ID and capabilities in the developer portal; the next build
-creates its profile.
+certificates and creates the distribution profile itself during export. You keep no certificates,
+no `.p8` and no profiles anywhere. When you add a new signable target (a widget, an extension),
+register its App ID and capabilities in the developer portal first; automatic signing should then
+pick it up on the next build.
 
-If you're migrating from manual signing with fastlane Match, switch Release to automatic signing and
-remove `PROVISIONING_PROFILE_SPECIFIER`. You can leave the old certificates repository alone until
-you're sure you won't go back.
-
-**Settings App Store Connect validates on upload** (these carried over from the old flow unchanged,
-because they're about the upload, not the build machine):
+**Settings App Store Connect validates on upload.** These are about the upload, not the build
+machine, so they apply whatever builds the app:
 
 - `GENERATE_INFOPLIST_FILE = YES`, so the build settings below become `Info.plist` keys.
-- `INFOPLIST_KEY_CFBundleIconName = AppIcon` — without it the upload is rejected (error 90713).
-- An `AppIcon` set in the asset catalog with a 1024×1024 PNG — without it, error 90022.
+- `INFOPLIST_KEY_CFBundleIconName = AppIcon`: without it the upload is rejected (error 90713).
+- An `AppIcon` set in the asset catalog with a 1024×1024 PNG: without it, error 90022.
 - `INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO` if the app only uses exempt encryption such as
   HTTPS through `URLSession`. It answers the export-compliance question in the build, so builds don't
   sit in TestFlight marked "Missing Compliance". Set `YES` only if you implement your own encryption.
@@ -242,9 +219,9 @@ because they're about the upload, not the build machine):
 - `IPHONEOS_DEPLOYMENT_TARGET` and `TARGETED_DEVICE_FAMILY` set to what you actually support.
 
 **Swift macros.** If any dependency uses Swift macros, a headless build stops at Xcode's "Trust &
-Enable" prompt. On Xcode Cloud, skip macro fingerprint validation in the post-clone script (shown in
-[the guard script](#ci_scriptsci_post_clonesh--the-guard)). Only do this for macro packages you've
-reviewed and pinned.
+Enable" prompt. Skip macro fingerprint validation in the post-clone script (shown in
+[the guard script](#ci_scriptsci_post_clonesh--the-guard)), only for macro packages you've reviewed
+and pinned.
 
 ---
 
@@ -256,55 +233,57 @@ them consistently.
 
 | Setting | Verify | Ship |
 |---|---|---|
-| **Purpose** | Prove `main` archives and signs; upload nothing | Archive, sign and upload to internal TestFlight |
+| **Purpose** | Archive `main`; upload nothing | Archive and upload to internal TestFlight |
 | **Environment → Xcode / macOS** | Pin a specific released Xcode version, not "Latest Release" | Same pin as Verify |
 | **Environment → Clean** | Off | Off (turn on only if you add external distribution, which requires it) |
-| **Environment variables** | Any your build needs, e.g. `GIT_LFS_SKIP_SMUDGE=1` (see gotchas) | Same as Verify |
+| **Environment variables** | Only what your build needs (see the LFS entry in the [failure catalogue](#failure-catalogue)) | Same as Verify |
 | **Start condition: Branch Changes** | Custom branches → *Branches beginning with* `xc-verify-` | Custom branches → *Branches beginning with* `xc-ship-` |
-| **Files and Folders** | Any file (no custom condition) | Any file (no custom condition) |
+| **Files and Folders** | Any file | Any file |
 | **Auto-cancel Builds** | On: a newer verify request supersedes an older one | Your choice: on means a second ship request cancels an in-flight one; off means both upload |
-| **Start condition: Manual Start** | Optional; if added, limit it to `main` | Limit it to the `main` branch only |
+| **Start condition: Manual Start** | None | Limited to the `main` branch |
 | **Actions** | Archive — iOS (your scheme) | Archive — iOS (your scheme) |
-| **Archive → Distribution preparation** | None (or TestFlight and App Store; it doesn't upload without a post-action) | TestFlight (Internal Testing Only), or TestFlight and App Store |
+| **Archive → Distribution preparation** | Set it the same as Ship if you want Verify to exercise export and signing | TestFlight (Internal Testing Only), or TestFlight and App Store |
 | **Post-actions** | None | TestFlight Internal Testing → your internal group |
 
 Notes on the choices:
 
 - **No `main` branch condition anywhere.** That's what makes "merges don't build" true. If Xcode's
   suggested workflow had *Branch Changes → main*, delete that condition.
+- **The prefix is the whole trigger.** We tried an extra Files and Folders condition that started a
+  build only when the request file changed. It added nothing: nothing pushes to a build branch except
+  the trigger script, so the branch prefix is enough. Leave Files and Folders on "any file".
+- **Manual Start.** Without a Manual Start condition, expect hand-started builds to be limited to
+  the refs the workflow's other conditions cover (we didn't test this). If you add one, limit it to `main`: then the App Store Connect
+  *Start Build* button is a safe human fallback that builds exactly `main`, and the guard passes
+  trivially.
 - **Pin the Xcode version.** "Latest Release" moves on Apple's schedule, not yours. Bump the pin
-  deliberately, run Verify, then ship. Apple occasionally retires images and asks you to update
-  workflows; do it in both at once.
-- **Limit Manual Start to `main`.** Out of the box a manual start can build any branch, which skips
-  every rule above. Restricted to `main`, the App Store Connect *Start Build* button becomes a safe
-  human fallback that builds exactly `main` (the guard passes trivially, since `main` equals `main`).
-- **Why no Test action.** This pattern treats the ship lane as packaging, not verification: tests
-  run before merge, wherever you run them. Every action you add costs compute hours on every
-  request. If you want tests in Xcode Cloud, put them in Verify or in a separate PR workflow (see
-  [Extension points](#extension-points)), not in Ship.
+  deliberately, run Verify, then ship. When Apple retires an image, move both workflows at once.
+- **No Test action.** Both lanes archive; neither tests. Every action you add costs compute hours on
+  every request, and runs `ci_post_clone.sh` again. If you want tests or a PR compile in Xcode Cloud,
+  put them in a separate PR workflow (see [Extension points](#extension-points)). A check summary
+  that reads "Test Failures: 0" doesn't mean tests ran.
 - **Build numbers are Xcode Cloud's.** Xcode Cloud sets `CFBundleVersion` from its own per-product
-  counter. Remove any script or fastlane step that increments the build number. Verify builds draw
-  from the same counter, so TestFlight build numbers will skip the numbers verify builds used.
+  counter. Remove any script or fastlane step that increments it. Verify builds draw from the same
+  counter, so TestFlight build numbers skip the numbers verify builds used.
 
----
+### Choosing branch prefixes
 
-## Choosing branch prefixes
-
-Xcode Cloud matches *Branches beginning with* against the whole branch name, so the prefix you
-type in App Store Connect must be the full start of the branch name.
+Xcode Cloud matches *Branches beginning with* against the whole branch name, so the prefix you type
+in App Store Connect must be the full start of the branch name.
 
 - **Plain setup:** `xc-verify-` and `xc-ship-`, with the app name after it: `xc-ship-<app>`,
   `xc-verify-<app>`. A per-request suffix is fine too (`xc-ship-<app>-<id>`).
 - **Agent harnesses with a fixed branch namespace:** some cloud coding agents can only push branches
-  under a fixed prefix (for example `claude/`). Nest the build prefix under it and type the nested
-  prefix in App Store Connect: `claude/xc-verify-`, `claude/xc-ship-`.
+  under a fixed prefix (say `<agent>/`). Nest the build prefix under it and type the nested prefix in
+  App Store Connect: `<agent>/xc-verify-`, `<agent>/xc-ship-`.
 - **Keep the build prefixes unique.** No feature branch, bot or tool should ever create a branch that
   starts with them. The trigger script refuses to run anywhere else, and the guard catches the rest.
 
-**Why branches and not tags?** Tag Changes is a valid start condition, but branches work better
-here: a request commit lives on a branch you can push again for the next request, every push is a
-new commit (so nothing is ever "already built"), and some cloud agent environments refuse tag pushes
-entirely.
+**Choose a trigger your automation is allowed to create.** Tag Changes is a valid start condition,
+and an earlier version of this pattern used release tags. It stopped working the day builds moved
+to sandboxed coding agents: their git access could push their own branch but refused tag pushes. A
+branch also suits the job better: you can push it again for the next request, and every push is a
+new commit, so nothing is ever "already built".
 
 ---
 
@@ -325,17 +304,17 @@ trigger itself. All three are generic; replace the placeholders and they work as
 
 ## `ci_scripts/ci_post_clone.sh` — the guard
 
-Xcode Cloud runs `ci_post_clone.sh` from the `ci_scripts` directory after it clones the repository
-and before it resolves Swift packages. It must sit in a `ci_scripts` directory next to your
-`.xcodeproj` or `.xcworkspace`, be committed executable (`chmod +x`), and start with a shebang;
-otherwise Xcode Cloud runs it with `zsh`, which can fail in odd ways.
+Xcode Cloud runs `ci_post_clone.sh` from the `ci_scripts` directory after it clones the repository,
+for every action in the workflow. It must sit in a `ci_scripts` directory next to your `.xcodeproj`
+or `.xcworkspace`, be committed executable (`chmod +x`), and start with a shebang; otherwise Xcode
+Cloud runs it with `zsh`, which can fail in odd ways.
 
 The guard is step 3. Steps 1 and 2 are optional fixes for problems many projects hit; delete them if
-you don't need them.
+you don't need them. (Step 1 uses `defaults`, so the script runs only on macOS.)
 
 ```sh
 #!/bin/sh
-# Xcode Cloud runs this after cloning, before Swift package resolution.
+# Xcode Cloud runs this after cloning the repository.
 # Lives at <repo>/ci_scripts/, next to <App>.xcodeproj. Must be committed executable (chmod +x).
 set -eu
 
@@ -343,9 +322,9 @@ set -eu
 #    headless build. Only for macro packages you've reviewed and pinned.
 defaults write com.apple.dt.Xcode IDESkipMacroFingerprintValidation -bool YES
 
-# 2. (Optional) Dependencies that reference Git LFS objects you can't fetch: skip LFS smudging.
-#    An exported variable doesn't survive past this script, so set it in git's global config.
-#    Also set GIT_LFS_SKIP_SMUDGE=1 in each workflow's Environment section as a second guard.
+# 2. (Optional) Dependencies that reference Git LFS objects that can't be fetched: skip LFS
+#    smudging for everything cloned after this point. An exported variable doesn't survive past
+#    this script, so set it in git's global config.
 git config --global filter.lfs.smudge "git-lfs smudge --skip -- %f"
 git config --global filter.lfs.process "git-lfs filter-process --skip"
 git config --global filter.lfs.required false
@@ -363,7 +342,7 @@ if ! git diff --quiet FETCH_HEAD HEAD -- . ':(exclude)ci_scripts/build-request.t
   echo "ci_post_clone: GUARD FAIL: ${CI_BRANCH:-this build} at $(git rev-parse --short HEAD) differs from main ($(git rev-parse --short FETCH_HEAD)) outside its build request. Only main's exact code may build. If main moved after the request, request again." >&2
   exit 1
 fi
-echo "ci_post_clone: guard pass: ${CI_BRANCH:-HEAD} at $(git rev-parse --short HEAD) matches main ($(git rev-parse --short FETCH_HEAD)) outside its build request"
+echo "ci_post_clone: guard pass: ${CI_WORKFLOW:-?} build ${CI_BUILD_NUMBER:-?} of ${CI_BRANCH:-HEAD} at $(git rev-parse --short HEAD) matches main ($(git rev-parse --short FETCH_HEAD)) outside its build request"
 ```
 
 How the guard works:
@@ -376,9 +355,11 @@ How the guard works:
   file.
 - It **fails closed.** If `main` can't be fetched, nothing builds.
 - A nonzero exit fails the whole build, before any compile time is spent.
+- The pass line logs the workflow and `CI_BUILD_NUMBER` next to the commit, so the build log in
+  App Store Connect ties a request commit to a build number.
 
-Put any other pre-build work (installing a tool, building a native library) *after* the guard, so
-it only ever runs for `main`'s code.
+Put any other pre-build work (installing a tool, building a native library) *after* the guard, in a
+helper script whose name doesn't start with `ci_`, so it only ever runs for `main`'s code.
 
 ## `ci_scripts/build-request.txt` — the request file
 
@@ -395,13 +376,15 @@ main: <full 40-character sha of main>
 ```
 
 Commit it on `main` once with placeholder values (`mode: none`, `main: none`). It is the one file
-a build branch may hold that differs from `main`, which is why the guard excludes it.
+a build branch may hold that differs from `main`, which is why the guard excludes it. The push
+starts the build; the file only makes each push a fresh, auditable commit.
 
 ## `scripts/ship.sh` — the trigger
 
 The trigger runs on a build branch, brings that branch to `origin/main`, rewrites the request file,
 commits it as `<mode> <UTC timestamp> main=<sha>`, pushes, and returns. The push starts the workflow.
-It refuses to run on any branch that doesn't carry the right prefix for the mode.
+It refuses to run on any branch that doesn't carry the right prefix for the mode. It's written for
+the `bash` 3.2 that ships with macOS as well as for Linux.
 
 ```bash
 #!/usr/bin/env bash
@@ -410,9 +393,11 @@ It refuses to run on any branch that doesn't carry the right prefix for the mode
 #   scripts/ship.sh --verify    verify: archive only, no upload (run on xc-verify-<app>)
 #   scripts/ship.sh --dry-run   say what would happen; change and push nothing
 # Pushes a new request commit and returns without waiting. Read the result from GitHub.
+
+# No `set -e`: every step below checks its own result and says what failed.
 set -uo pipefail
 
-PREFIX="${SHIP_BRANCH_PREFIX:-}"     # e.g. "claude/" if your agent can only push under a namespace
+PREFIX="${SHIP_BRANCH_PREFIX:-}"     # e.g. "<agent>/" if your agent can only push under a namespace
 REQUEST=ci_scripts/build-request.txt
 
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 2
@@ -422,7 +407,7 @@ for arg in "$@"; do
   case "$arg" in
     --verify) mode=verify ;;
     --dry-run) dry=1 ;;
-    -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
     *) echo "ship: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -433,27 +418,34 @@ case "$branch" in
   *) echo "ship: a $mode build runs only from a ${PREFIX}xc-$mode-<app> branch; this is $branch" >&2; exit 2 ;;
 esac
 
-git fetch --quiet --no-tags origin "+refs/heads/main:refs/remotes/origin/main" \
-  || { echo "ship: fetch failed" >&2; exit 2; }
-git fetch --quiet --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch" 2>/dev/null || true
+# Fetch main and every build branch in one call, and fail loudly if the network is down.
+git fetch --quiet --no-tags origin \
+    "+refs/heads/main:refs/remotes/origin/main" \
+    "+refs/heads/${PREFIX}xc-*:refs/remotes/origin/${PREFIX}xc-*" \
+  || { echo "ship: could not fetch from origin" >&2; exit 2; }
 
 target="$(git rev-parse origin/main)"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 msg="$mode $stamp main=$target"
 
 if [ "$dry" = 1 ]; then
-  echo "dry run: would bring $branch to main ${target:0:12}, commit \"$msg\" and push $branch"
+  echo "dry run: would bring $branch to main $target, commit \"$msg\" and push $branch"
   exit 0
 fi
 
+# The merge below can create a merge commit, which needs a git identity.
+git config user.name >/dev/null && git config user.email >/dev/null \
+  || { echo "ship: set git user.name and user.email first" >&2; exit 2; }
+
 # A build branch holds main plus its request, nothing else.
-git diff --quiet HEAD -- && git diff --cached --quiet \
+git diff --quiet HEAD -- \
   || { echo "ship: $branch has uncommitted changes" >&2; exit 2; }
 if git rev-parse --verify --quiet "refs/remotes/origin/$branch" >/dev/null; then
   git merge --quiet --ff-only "refs/remotes/origin/$branch" \
     || { echo "ship: local $branch has diverged from origin/$branch; reset it to origin/$branch" >&2; exit 2; }
 fi
-git merge --quiet --no-edit origin/main \
+# -X theirs: if main ever changes the request file's header, take main's copy; it's rewritten below.
+git merge --quiet --no-edit -X theirs origin/main \
   || { git merge --abort >/dev/null 2>&1; echo "ship: could not merge origin/main" >&2; exit 2; }
 git diff --quiet origin/main HEAD -- . ":(exclude)$REQUEST" \
   || { echo "ship: $branch differs from main outside $REQUEST" >&2; exit 2; }
@@ -466,12 +458,12 @@ requested: $stamp
 branch: $branch
 main: $target
 EOF
-git add -- "$REQUEST" && git commit --quiet -m "$msg" -- "$REQUEST" \
+git add -- "$REQUEST" && git commit --quiet --allow-empty -m "$msg" -- "$REQUEST" \
   || { echo "ship: could not commit the request" >&2; exit 2; }
 
 for attempt in 1 2 3 4; do
   if out="$(git push --quiet origin "HEAD:refs/heads/$branch" 2>&1)"; then
-    echo "pushed $branch at $(git rev-parse --short HEAD): $msg"
+    echo "pushed $branch at $(git rev-parse HEAD): $msg"
     echo "Xcode Cloud starts the $mode workflow on this push. Read the result on that commit in GitHub."
     exit 0
   fi
@@ -490,12 +482,14 @@ Design notes:
   an agent's sandbox may forbid anyway). The guard doesn't care about history, only the tree.
 - **The tree check before committing** catches a branch that picked up anything besides requests,
   before it wastes a build.
-- **It never waits.** A build takes as long as it takes; blocking an agent session on it buys
-  nothing. Reading the result is a separate, cheap step.
+- **It never waits.** An earlier version polled for the result by default. In a sandbox that could
+  push but not read GitHub statuses, the wait always timed out and reported nothing. Reading the
+  result is a separate, cheap step, done by whoever can read GitHub.
 - **It never skips.** Every run is a build. Run it only when a build is wanted.
 - **Retries only network errors.** A `403`, "denied" or "rejected" is a permission or protection
   decision; retrying it is pointless and, in some agent sandboxes, looks like trying to route around
   a control.
+- **It prints the full request commit SHA**, which is what you query in the next step.
 
 ---
 
@@ -506,8 +500,8 @@ Design notes:
 **From a coding agent.** Start a **separate** build session whose branch is the build branch
 (`xc-verify-<app>` or `xc-ship-<app>`), and have it run `scripts/ship.sh --verify` or
 `scripts/ship.sh`. Keep build sessions separate from coding sessions: a coding session never
-checks out a build prefix, so nothing it pushes can start a build. Creating the session or the
-branch starts nothing; only the push from `ship.sh` does.
+checks out a build prefix, so nothing it pushes can start a build. Opening the session starts
+nothing; only the push from `ship.sh` does.
 
 **From a terminal.**
 
@@ -517,195 +511,196 @@ git switch xc-ship-<app> 2>/dev/null || git switch -c xc-ship-<app> origin/main
 scripts/ship.sh            # or: scripts/ship.sh --verify on xc-verify-<app>
 ```
 
-**From App Store Connect.** Xcode Cloud → the Ship workflow → **Start Build** on `main`. Manual
-start is limited to `main`, so this builds exactly `main` with no request file needed.
+**From App Store Connect.** Xcode Cloud → the Ship workflow → **Start Build** on `main`, if you gave
+Ship a Manual Start condition limited to `main`. It builds exactly `main` with no request file.
 
-**A good habit:** verify first after anything that could break the archive (a new dependency, a
-project-file change, an Xcode bump), then ship. Ship directly for routine changes. Bundle related
-work into one ship rather than shipping every merge; TestFlight uploads and compute hours are both
-finite.
+**When to verify first.** Verify right after merging anything Xcode hasn't compiled yet: a
+dependency or vendored-package refresh, a project-file change, an Xcode bump, or any Swift change
+if nothing compiles your PRs for Apple platforms. Be clear about what that buys. A ship that fails
+at compile uploads nothing and costs about the same five minutes as a failed verify, so verify isn't
+cheaper. It tells you sooner, without spending a TestFlight build. Bundle related work into one
+ship rather than shipping every merge; TestFlight uploads and compute hours are both finite.
 
 ## Reading the result from GitHub
 
-Xcode Cloud reports each build back to GitHub on the commit it built, which is the request commit.
-Two things appear there:
+Xcode Cloud reports each build back to GitHub on the commit it built, which is the request commit
+`ship.sh` printed. Two things appear there:
 
-| What | Name | Where |
+| What | Name | Read it with |
 |---|---|---|
-| **Check run** (one per action) | `<Product> \| <Workflow> \| <Action>`, e.g. `MyApp \| Ship \| Archive - iOS` | `GET /repos/{owner}/{repo}/commits/{sha}/check-runs`, from the app with slug `xcode-cloud` |
-| **Commit status** (one per workflow) | `<Product> \| <Workflow>`, e.g. `MyApp \| Ship` | `GET /repos/{owner}/{repo}/commits/{sha}/status` |
+| **Check run**, one per action | `<Product> \| <Workflow> \| <Action>`, e.g. `MyApp \| Ship \| Archive - iOS` | `GET /repos/{owner}/{repo}/commits/{sha}/check-runs` (app slug `xcode-cloud`) |
+| **Commit status**, one per workflow | `<Product> \| <Workflow>`, e.g. `MyApp \| Ship` | `GET /repos/{owner}/{repo}/commits/{sha}/status` |
 
 ```bash
-SHA=$(git rev-parse origin/xc-ship-<app>)    # the request commit ship.sh pushed
+SHA=<request commit printed by ship.sh>
 
-# Per-action detail: status, conclusion, and the archive's error/warning counts
+# The workflow's verdict: this is the one to trust for a ship
+gh api "repos/<owner>/<repo>/commits/$SHA/status" \
+  --jq '.statuses[] | [.context, .state, .description] | @tsv'
+
+# Per-action detail: conclusion, and error/warning counts in the title
 gh api "repos/<owner>/<repo>/commits/$SHA/check-runs" \
   --jq '.check_runs[] | select(.app.slug == "xcode-cloud")
         | [.name, .status, (.conclusion // "-"), .output.title] | @tsv'
 
-# One line per workflow
-gh api "repos/<owner>/<repo>/commits/$SHA/status" \
-  --jq '.statuses[] | [.context, .state, .description] | @tsv'
+# On a failure: the compiler error with file and line
+gh api "repos/<owner>/<repo>/commits/$SHA/check-runs" \
+  --jq '.check_runs[] | select(.app.slug == "xcode-cloud") | .output.summary'
 ```
 
-What you get and what you don't:
+How to read them:
 
-- **Pass/fail, per workflow and per action**, plus the error and warning counts in the check run's
-  summary. That's enough for "did the ship work?".
-- **A link to the build in App Store Connect** (`details_url` on the check run, `target_url` on the
-  status), for when you do want the full log.
-- **No build number.** It isn't in either object. If you need it, it's in App Store Connect, or
-  `CI_BUILD_NUMBER` inside the build's own scripts.
-- **No "it reached TestFlight".** Processing after upload happens afterwards on Apple's side. A green
-  ship check means the upload succeeded; the build appears in TestFlight once Apple finishes
-  processing it.
+- **The commit status is the verdict.** It reads `success` / `succeeded` or `failure` / `failed`
+  once the whole workflow, post-actions included, has finished. The archive check run finishes
+  first; on a ship, the status landed between 30 seconds and about 3 minutes after a green archive
+  check, while the upload ran. A green archive check alone doesn't mean the build reached TestFlight.
+- **A failed check run's conclusion is `action_required`, not `failure`.** Test for "anything but
+  `success`", never for `failure`.
+- **The details are on GitHub.** The check run's `output.title` carries the counts ("37 warnings",
+  "1 error, 21 warnings"). Its `output.summary` is a table of errors, test failures, analysis issues
+  and warnings, followed by each error with its file and line. The annotations endpoint is empty.
+  You rarely need to open App Store Connect; the status's `target_url` links there when you do.
+- **No build number.** It isn't in either object; it's in App Store Connect.
+- **No full log.** GitHub has the summary, not a downloadable `xcodebuild` transcript.
+- **Duplicates happen.** GitHub sometimes records the same terminal status twice; the combined
+  status endpoint above already returns the latest per context.
 - **The results sit on a commit no PR points at.** That's fine for the API. In the GitHub web UI,
-  open the commit (or the branch's commit list) to see the checks.
+  open the commit to see the checks.
 
-To wait for a result in a script, poll the check-runs endpoint until every `xcode-cloud` run for
-your workflow has `status: completed`, then fail if any `conclusion` isn't `success`. Filter by
-`started_at` after the request's timestamp if the same commit could have older runs. Poll slowly
-(a minute or more between calls); archives take a while.
+**Report pass or fail and stop.** What happens after upload (TestFlight processing, availability to
+the group) is Apple's and isn't on GitHub. Don't chase it; if a build doesn't show up in TestFlight,
+the person installing it will notice. And never call a cancelled, failed or missing result a ship.
 
-Note that reading results needs GitHub API access. Some cloud agent environments allow `git push`
-but not arbitrary GitHub API calls; in those, read the check on the commit page in a browser, or
-have a session with API access read it.
+If a script has to wait, poll the status endpoint slowly (a minute or more between calls) until the
+workflow's context appears with a state other than `pending`. Builds that pass take roughly 7–17 minutes for the
+archive and up to about 21 minutes end to end; builds that fail at compile report in about 5–6.
+
+Reading results needs GitHub API access. Some cloud agent environments allow `git push` but not
+arbitrary GitHub API calls; in those, read the checks on the commit page in a browser, or have a
+session with API access read them.
 
 ## When a build fails
 
-1. Read the failing check's summary and open its `details_url` for the log.
+1. Read the failing check's `output.summary`: it names the file, line and error. Open App Store
+   Connect only if that isn't enough.
 2. **Guard failure** (the log shows `GUARD FAIL`): either `main` moved after the request was pushed,
    or the branch picked up a change. Request again; `ship.sh` re-merges `main`.
-3. **Build or upload failure:** fix it on a normal branch, merge to `main` through review, then
-   request a new build. Never commit a fix to a build branch: the guard will fail it, by design.
-4. **Upload rejected by App Store Connect:** see the gotchas; these are almost always project
-   settings or a missing app record.
+3. **Compile failure:** fix it on a normal branch, merge to `main` through review, then request a new
+   build. Never commit a fix to a build branch: the guard will fail it, by design. If the error came
+   from a vendored package, fix it upstream, add a check that fails on the old source, then refresh
+   the vendored copy.
+4. **Upload rejected by App Store Connect:** see the
+   [upload validation settings](#signing-and-xcode-project-settings); these are almost always
+   project settings or a missing app record.
 
 ---
 
-# Part 5 — Limits and gotchas
+# Part 5 — What running it taught us
 
-## Gotchas — real errors you will hit, with fixes
+## Lessons from the first 25 builds
 
-### 1. A merge to `main` during a build fails the guard
+Over three weeks, two apps sent about 25 requests through this pattern: a little over half verify,
+the rest ship. Three failed. None was a signing, upload or guard failure.
 
-**Symptom:** A request that was fine when pushed fails in post-clone with `GUARD FAIL … differs from
-main`.
+- **The archive is the first Apple compiler.** In this setup, pull requests merged on a Linux-only
+  check, and nothing compiled Swift for Apple platforms before the archive. All three failures were
+  compile errors that no pre-merge check caught: a Swift 6 strict-concurrency error (a captured
+  `var` used in concurrently executing code), a missing explicit framework import, and a result
+  builder annotation left on the wrong function after a refactor. Each was fixed forward by a small
+  PR within 10–12 minutes, and the next request passed.
+- **Portable checks hide Apple-only errors.** One failure passed every Linux check because a
+  compatibility shim supplied the function the real build couldn't find. SwiftUI and result
+  builders don't compile on Linux at all. If your pre-merge checks run elsewhere, expect the archive
+  to find what they can't.
+- **Failures are fast, passes are slow.** Failed builds died at compile in about 5 minutes; passing
+  archives took 7–17. A slow result is usually a good one.
+- **Vendored packages compile only in their host.** Two of the three failures were in a package
+  vendored into an app from another repository that has no Apple build lane of its own. Its code is
+  first compiled for iOS inside the host app's archive, so verify the host after every refresh.
+- **The fix pattern that worked:** fix upstream, add a check that fails on the old source, merge
+  under normal review, then send exactly one new request. Don't remove features to get past the
+  compiler.
+- **Simple won twice.** We tried a Files and Folders start condition on the request file, and an
+  Xcode Cloud Slack post-action so agents could read results. Both were dropped: the branch prefix
+  alone starts the right build, and the GitHub status gives agents the result without another
+  channel to watch.
+- **Tags were the wrong trigger for agents.** See
+  [Choosing branch prefixes](#choosing-branch-prefixes).
+- **Warning counts are a free trend line.** Each check title carries the warning count. A jump means
+  new deprecations or concurrency warnings, often after an Xcode bump.
 
-**Cause:** The guard compares the build branch with `main` *as it is when the build runs*. If
-something merged in between, they differ.
+## Failure catalogue
 
-**Fix:** Request again. It's the cheap, intended outcome: the guard would rather fail than build a
-`main` that no longer exists. Avoid it by not merging while a ship is in flight.
+### Seen in production
 
-### 2. Creating a build branch or session doesn't start a build
+**Compile error in the archive.** *Symptom:* the check run's conclusion is `action_required`, its
+title reads "1 error, N warnings", the status is `failure` after about 5 minutes. *Fix:* read
+`output.summary` for the file and line, fix on a normal branch, merge, request again. See
+[Lessons](#lessons-from-the-first-25-builds).
 
-**Symptom:** You created `xc-verify-<app>` (or an agent session on it) and nothing happened.
+### Designed against
 
-**Cause:** Xcode Cloud's Branch Changes condition fires on pushed commits. Creating a branch from an
-existing commit, or opening a session, pushes nothing new.
+**A merge to `main` between the request and the guard fails the build.** The guard compares the build branch with
+`main` as it is when the build runs. If something merged in between, they differ and the build fails
+with `GUARD FAIL … differs from main`. Request again; the guard would rather fail than build a `main`
+that no longer exists. The window closes once the post-clone step has run, so avoid merging in the few minutes after a
+request.
 
-**Fix:** Run `scripts/ship.sh`. The fresh request commit is what starts the build.
+**Opening a build session starts nothing.** A branch that exists only locally, or an agent session
+that hasn't pushed, starts nothing; the fresh request commit from `ship.sh` is what starts the
+build. Pushing a new build branch that points at an existing commit is untested here; don't rely on
+it either way.
 
-### 3. Manual start builds a branch the guard was meant to protect
+**A broad Manual Start builds any branch.** If a Manual Start condition covers feature branches,
+anyone with App Store Connect access can build them. The guard then fails the build, but only after
+Xcode Cloud has cloned and started it. Limit Manual Start to `main`, or leave it off.
 
-**Symptom:** Someone pressed *Start Build* in App Store Connect on a feature branch and it built.
+**`[ci skip]` in a commit message skips the build.** Xcode Cloud skips a push whose latest commit
+message contains it. `ship.sh` generates the message and never includes it; keep it that way if you
+customize the message.
 
-**Cause:** A Manual Start condition applies to whatever branches you configure it for, and a broad
-setting lets anyone with App Store Connect access build any branch. The guard then fails the build,
-since the branch differs from `main`, but only after Xcode Cloud has cloned and started it.
+**The post-clone script doesn't run, or fails strangely.** The script isn't executable in git, has
+no shebang, sits somewhere other than a `ci_scripts` directory next to the project or workspace, or
+has a different name. Without a shebang, Xcode Cloud runs it with `zsh`. `chmod +x`, commit (git
+records the mode), keep `#!/bin/sh` first, and don't prefix helper scripts with `ci_`.
 
-**Fix:** Restrict the Manual Start condition to the `main` branch in both workflows.
+**Package resolution fails on Git LFS objects.** Some Swift package dependencies reference LFS files
+that can't be fetched. Skip LFS smudging in `ci_post_clone.sh`, and if needed set
+`GIT_LFS_SKIP_SMUDGE=1` in each workflow's environment. That variable also applies to Xcode Cloud's
+own clone of your repository, so don't set it if your app's repository needs its own LFS files;
+use only the post-clone config, which affects later clones.
 
-### 4. `[ci skip]` in a commit message skips the build
+**The archive stops on a Swift macro.** "Target must be enabled before it can be used", or a hang on
+macro trust. Skip macro fingerprint validation in the post-clone script, for macro packages you've
+reviewed and pinned.
 
-**Symptom:** A request pushed fine but no build appeared.
+**A workflow stops building after an Xcode image is retired.** Update the Xcode pin in both
+workflows together, request a verify build, then ship.
 
-**Cause:** Xcode Cloud skips a push whose latest commit title or message contains `[ci skip]`.
+### Upload validation
 
-**Fix:** The request commit's message is generated by `ship.sh` and never contains it. If you
-customize the message, keep it that way.
-
-### 5. The post-clone script doesn't run, or fails strangely
-
-**Symptom:** The guard's log lines never appear, or the script fails on syntax that works in your
-shell.
-
-**Cause:** The script isn't executable in git, has no shebang, sits somewhere other than a
-`ci_scripts` directory next to the project or workspace, or has a different name. Without a shebang
-on an executable file, Xcode Cloud runs it with `zsh`.
-
-**Fix:** `chmod +x ci_scripts/ci_post_clone.sh`, commit (git records the mode), keep `#!/bin/sh`
-first. Helper scripts can live in `ci_scripts/` too; don't prefix them with `ci_`.
-
-### 6. Package resolution fails on Git LFS objects
-
-**Symptom:** Swift package resolution fails while checking out a dependency that references Git LFS
-files you don't need.
-
-**Cause:** Some upstream packages track large files in LFS that can't be fetched anonymously.
-
-**Fix:** Skip LFS smudging globally in `ci_post_clone.sh` (an `export` in the script doesn't survive
-into later steps) and set `GIT_LFS_SKIP_SMUDGE=1` in each workflow's environment as a second guard.
-
-### 7. The archive stops on a Swift macro
-
-**Symptom:** The archive fails with "Target must be enabled before it can be used" or hangs on macro
-trust.
-
-**Cause:** Swift macros need a one-time trust decision that a headless build can't make.
-
-**Fix:** `defaults write com.apple.dt.Xcode IDESkipMacroFingerprintValidation -bool YES` in the
-post-clone script, for macro packages you've reviewed and pinned.
-
-### 8. Upload rejected: missing icon or `CFBundleIconName`
-
-**Symptom:** The archive succeeds, the TestFlight post-action fails with error 90022 (no app icon)
-or 90713 (missing `CFBundleIconName`).
-
-**Fix:** See [Signing and Xcode project settings](#signing-and-xcode-project-settings): an
-`AppIcon` set with a 1024×1024 PNG, and `INFOPLIST_KEY_CFBundleIconName = AppIcon`.
-
-### 9. "Missing Compliance" on every build
-
-**Fix:** `INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO` if your encryption is exempt, so the
-answer ships inside the build.
-
-### 10. The first ship fails because the app record doesn't exist
-
-**Fix:** Create the app in App Store Connect (**Apps → +**) with the exact bundle ID before the
-first ship. Xcode Cloud setup alone doesn't create it.
-
-### 11. The build is in TestFlight but not on your phone
-
-**Cause:** The Apple ID on the phone isn't in the internal tester group, or isn't a member of the
-team.
-
-**Fix:** Invite that Apple ID to the team in **Users and Access**, accept the invite, then add it to
-the internal group the Ship workflow's post-action distributes to.
-
-### 12. A workflow stops building after an Xcode Cloud image update
-
-**Cause:** Apple retires older Xcode and macOS images and asks you to move workflows to a supported
-version.
-
-**Fix:** Update the Xcode pin in both workflows together, request a verify build, then ship.
+Errors 90022 and 90713, "Missing Compliance" and a first ship with no app record are all project or
+account settings, listed under [Signing and Xcode project settings](#signing-and-xcode-project-settings)
+and [Prerequisites](#prerequisites). If a build reaches TestFlight but not your phone, the phone's
+Apple ID isn't in the internal tester group or the team. How an upload failure shows on GitHub is
+untested here, since none happened; expect the archive check to pass and the workflow status to
+fail.
 
 ---
 
 ## Limits of the design
 
 - **The guard catches accidents, not intent.** It runs from the branch being built, so someone who
-  can push a build branch can also push an edited guard. It stops stray pushes and forgotten feature
-  branches, which is what it's for. The real control is who can push to the repository and merge to
-  `main`.
-- **No tests at ship.** The workflows archive; they don't test. If tests matter to a build, they
-  have to have passed before merge.
+  can push a build branch can also push an edited guard and ship code that isn't on `main`. The real
+  control is who can push build branches and merge to `main`.
+- **No tests at ship, and maybe no Apple compile before merge.** The workflows archive; they don't
+  test. If nothing compiles your Swift for Apple platforms before merge, the archive is your first
+  compiler; expect compile failures there.
 - **One request, one build.** There's no queueing logic of your own. With Auto-cancel on, a newer
   request for the same workflow cancels an older one still running.
 - **Results need the GitHub API.** A pusher that can't call it has to read the commit page instead.
-- **No build number in GitHub.** Correlating a TestFlight build number with a commit means opening
-  App Store Connect (or adding a post-xcodebuild script that reports it somewhere you can read).
+- **No build number in GitHub.** Correlate through App Store Connect, or a
+  post-xcodebuild script that reports it somewhere you can read.
 - **TestFlight upload limits.** Apple limits how many builds you can upload per app per day and
   doesn't publish a clear number. Bundle work into fewer ships; use Verify for "does it build?".
 
@@ -715,8 +710,8 @@ version.
 
 - **Xcode Cloud:** Apple Developer Program membership includes 25 compute hours per month. Apple
   sells larger monthly plans (100, 250, 1,000 and 10,000 hours), and unused hours don't roll over.
-  Only an archive per request runs in this pattern, so the included hours go a long way; adding a
-  Test action to every request is what eats them.
+  At 7–17 minutes per archive, 25 hours is roughly 90–210 builds a month. Adding a Test action to
+  every request is what eats them.
 - **GitHub:** nothing. No Actions minutes, no runners, no secrets.
 - **Your Mac:** nothing after the one-time setup.
 
@@ -724,25 +719,57 @@ version.
 
 # Appendix
 
-## Multi-app pattern
+## Migrating from the GitHub Actions + fastlane flow
 
-- **One repository per app** is the simplest: each repository gets its own Verify and Ship
-  workflows, its own `ci_scripts/`, and its own `ship.sh`. Use the app name in the branch
-  (`xc-ship-<app>`) so a glance at the branch tells you which app it is, even though each
-  repository's workflows only see their own branches.
-- **One build session per app.** A build session builds one app; start another for the other.
-- **Several apps in one repository:** Xcode Cloud allows only one `ci_scripts` directory per
-  repository, and each app is a separate Xcode Cloud product with its own workflows. Give each app
-  its own prefixes (`xc-ship-<app>-`) and its own request file (`ci_scripts/build-request-<app>.txt`),
-  have `ship.sh` take the app name, and have the guard exclude only that app's request file
-  (`CI_PRODUCT` or `CI_WORKFLOW` tells the script which app is building).
+| | Old flow (GitHub Actions + fastlane) | This flow (Xcode Cloud) |
+|---|---|---|
+| Build machine | GitHub-hosted macOS runner, optionally a self-hosted Mac | Apple's Xcode Cloud machines; no runner of your own |
+| Signing | Manual signing, fastlane Match, a private certificates repo, a deploy key, a Match password | Automatic, cloud-managed signing; no certificates or profiles leave Apple |
+| Apple credentials in GitHub | App Store Connect API key, issuer ID and `.p8` as Actions secrets | None |
+| What starts a build | Every push to `main` (or a release tag) | An explicit build request pushed to a dedicated branch; merges build nothing |
+| Build number | fastlane reads the latest TestFlight number and adds one | Xcode Cloud's own counter (raise its next number, or bump the version, when you migrate) |
+| Workflow definition | `.github/workflows/*.yml` in the repo | Two workflows in App Store Connect, plus `ci_scripts/` in the repo |
+| Result | GitHub Actions run | Xcode Cloud check run and commit status on the request commit |
+| Tooling to keep current | Ruby, Bundler, fastlane, pinned action SHAs, runner image, Xcode pin | The Xcode version selected in each workflow |
+
+Why move: the old flow worked, but almost all of its moving parts existed to get Apple credentials
+safely onto a machine Apple doesn't run. Xcode Cloud already holds them. Deleting the certificates
+repository, the Match password, the API key secrets, the runner and the Ruby toolchain removed most
+of what could break or leak. Building only on request also stopped spending TestFlight uploads and
+build minutes on commits nobody was going to install.
+
+Migration steps:
+
+1. Switch Release to automatic signing and remove `PROVISIONING_PROFILE_SPECIFIER`.
+2. Set Xcode Cloud's next build number above the highest build you already uploaded for the
+   current version, or bump the version.
+3. Add `ci_scripts/` and `scripts/ship.sh`, merge them, then create the two workflows.
+4. Run one verify, then one ship, and read both results from GitHub.
+5. Disable the old workflow files. Keep the certificates repository and secrets until you're sure
+   you won't go back.
+
+The [upload validation settings](#signing-and-xcode-project-settings) carry over unchanged.
+
+## Several apps, and vendored packages
+
+- **One repository per app** is the simplest: each gets its own Verify and Ship workflows, its own
+  `ci_scripts/` and its own `ship.sh`. Put the app name in the branch (`xc-ship-<app>`) so a glance
+  tells you which app it is, and use one build session per app.
+- **Several apps in one repository:** Xcode Cloud uses the `ci_scripts` directory next to the
+  project or workspace a workflow builds. If several apps share one project or workspace, give each
+  app its own prefixes and request file, and have the guard exclude only the building
+  app's request file (`CI_PRODUCT` or `CI_WORKFLOW` tells it which).
+- **A package vendored into an app** has no build lane of its own; its iOS build is the host app's
+  archive. Keep its own checks in its repository, but treat a verify of the host as the real compile
+  after every refresh.
 
 ## Extension points
 
-- **Tests in the cloud.** Add a Test action to Verify, or a separate workflow on *Pull Request
-  Changes* targeting `main`, so PRs get an Xcode Cloud check. Keep Ship as packaging only.
-- **Notifications.** Add a Slack post-action, or email notifications, to the Ship workflow if you
-  want a push when a build lands.
+- **Compile pull requests.** If compile errors keep reaching the archive, add a separate workflow on
+  *Pull Request Changes* targeting `main` with a Build (or Test) action, so PRs get an Xcode Cloud
+  check before merge. Keep Ship as packaging only.
+- **Notifications.** A Slack or email post-action on Ship gives people a push when a build lands.
+  For agents, the GitHub status is simpler; we tried Slack for that and dropped it.
 - **Report the build number.** A `ci_post_xcodebuild.sh` can post `CI_BUILD_NUMBER`, `CI_COMMIT` and
   `CI_XCODEBUILD_EXIT_CODE` somewhere you can read (it runs even when `xcodebuild` fails). Use a
   workflow environment variable marked **Secret** for any token it needs.

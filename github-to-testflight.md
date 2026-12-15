@@ -517,7 +517,7 @@ Ship a Manual Start condition limited to `main`. It builds exactly `main` with n
 **When to verify first.** Verify right after merging anything Xcode hasn't compiled yet: a
 dependency or vendored-package refresh, a project-file change, an Xcode bump, or any Swift change
 if nothing compiles your PRs for Apple platforms. Be clear about what that buys. A ship that fails
-at compile uploads nothing and costs about the same five minutes as a failed verify, so verify isn't
+at compile uploads nothing and costs about as much as a failed verify, so verify isn't
 cheaper. It tells you sooner, without spending a TestFlight build. Bundle related work into one
 ship rather than shipping every merge; TestFlight uploads and compute hours are both finite.
 
@@ -543,9 +543,9 @@ gh api "repos/<owner>/<repo>/commits/$SHA/check-runs" \
   --jq '.check_runs[] | select(.app.slug == "xcode-cloud")
         | [.name, .status, (.conclusion // "-"), .output.title] | @tsv'
 
-# On a failure: the compiler error with file and line
+# On a failure: each error and warning with file and line
 gh api "repos/<owner>/<repo>/commits/$SHA/check-runs" \
-  --jq '.check_runs[] | select(.app.slug == "xcode-cloud") | .output.summary'
+  --jq '.check_runs[] | select(.app.slug == "xcode-cloud") | .output.text'
 ```
 
 How to read them:
@@ -557,11 +557,12 @@ How to read them:
 - **A failed check run's conclusion is `action_required`, not `failure`.** Test for "anything but
   `success`", never for `failure`.
 - **The details are on GitHub.** The check run's `output.title` carries the counts ("37 warnings",
-  "1 error, 21 warnings"). Its `output.summary` is a table of errors, test failures, analysis issues
-  and warnings, followed by each error with its file and line. The annotations endpoint is empty.
-  You rarely need to open App Store Connect; the status's `target_url` links there when you do.
+  "1 error, 21 warnings"). `output.summary` is only a table of counts: errors, test failures,
+  analysis issues and warnings. `output.text` lists each error and warning with its file, line and
+  message. The annotations endpoint is empty. If `output.text` is empty or isn't enough, the check
+  run's `details_url` (or the status's `target_url`) opens the build report in App Store Connect.
 - **No build number.** It isn't in either object; it's in App Store Connect.
-- **No full log.** GitHub has the summary, not a downloadable `xcodebuild` transcript.
+- **No full log.** GitHub has the error and warning list, not a downloadable `xcodebuild` transcript.
 - **Duplicates happen.** GitHub sometimes records the same terminal status twice; the combined
   status endpoint above already returns the latest per context.
 - **The results sit on a commit no PR points at.** That's fine for the API. In the GitHub web UI,
@@ -572,8 +573,9 @@ the group) is Apple's and isn't on GitHub. Don't chase it; if a build doesn't sh
 the person installing it will notice. And never call a cancelled, failed or missing result a ship.
 
 If a script has to wait, poll the status endpoint slowly (a minute or more between calls) until the
-workflow's context appears with a state other than `pending`. Builds that pass take roughly 7–17 minutes for the
-archive and up to about 21 minutes end to end; builds that fail at compile report in about 5–6.
+workflow's context appears with a state other than `pending`. By the clock, passing archives took
+roughly 7–17 minutes and up to about 21 minutes from push to final status; compile failures reported
+in about 5–8. These are elapsed times, not compute usage.
 
 Reading results needs GitHub API access. Some cloud agent environments allow `git push` but not
 arbitrary GitHub API calls; in those, read the checks on the commit page in a browser, or have a
@@ -581,8 +583,8 @@ session with API access read them.
 
 ## When a build fails
 
-1. Read the failing check's `output.summary`: it names the file, line and error. Open App Store
-   Connect only if that isn't enough.
+1. Read the failing check's `output.text`: it names the file, line and error. Open the build report
+   in App Store Connect only if that isn't enough.
 2. **Guard failure** (the log shows `GUARD FAIL`): either `main` moved after the request was pushed,
    or the branch picked up a change. Request again; `ship.sh` re-merges `main`.
 3. **Compile failure:** fix it on a normal branch, merge to `main` through review, then request a new
@@ -609,11 +611,14 @@ the rest ship. Three failed. None was a signing, upload or guard failure.
   builder annotation left on the wrong function after a refactor. Each was fixed forward by a small
   PR within 10–12 minutes, and the next request passed.
 - **Portable checks hide Apple-only errors.** One failure passed every Linux check because a
-  compatibility shim supplied the function the real build couldn't find. SwiftUI and result
-  builders don't compile on Linux at all. If your pre-merge checks run elsewhere, expect the archive
-  to find what they can't.
-- **Failures are fast, passes are slow.** Failed builds died at compile in about 5 minutes; passing
-  archives took 7–17. A slow result is usually a good one.
+  compatibility shim supplied the function the real build couldn't find. SwiftUI isn't available on
+  Linux, so a Linux check leaves out the real views and never type-checks them. Result builders
+  themselves are a Swift language feature and compile anywhere; the error was in a view the portable
+  check didn't include. If your pre-merge checks run elsewhere, expect the archive to find what they
+  leave out.
+- **Failures are usually faster, but not always.** Compile failures reported in about 5–8 minutes;
+  passing archives took 7–17. The ranges overlap, so don't read anything into how long a build is
+  taking. Wait for the status.
 - **Vendored packages compile only in their host.** Two of the three failures were in a package
   vendored into an app from another repository that has no Apple build lane of its own. Its code is
   first compiled for iOS inside the host app's archive, so verify the host after every refresh.
@@ -634,8 +639,8 @@ the rest ship. Three failed. None was a signing, upload or guard failure.
 ### Seen in production
 
 **Compile error in the archive.** *Symptom:* the check run's conclusion is `action_required`, its
-title reads "1 error, N warnings", the status is `failure` after about 5 minutes. *Fix:* read
-`output.summary` for the file and line, fix on a normal branch, merge, request again. See
+title reads "1 error, N warnings", the status is `failure` after about 5–8 minutes. *Fix:* read
+`output.text` for the file and line, fix on a normal branch, merge, request again. See
 [Lessons](#lessons-from-the-first-25-builds).
 
 ### Designed against
@@ -681,8 +686,12 @@ workflows together, request a verify build, then ship.
 
 Errors 90022 and 90713, "Missing Compliance" and a first ship with no app record are all project or
 account settings, listed under [Signing and Xcode project settings](#signing-and-xcode-project-settings)
-and [Prerequisites](#prerequisites). If a build reaches TestFlight but not your phone, the phone's
-Apple ID isn't in the internal tester group or the team. How an upload failure shows on GitHub is
+and [Prerequisites](#prerequisites). If a build passes on GitHub but isn't on your phone, check in
+App Store Connect, in this order: the build is listed under TestFlight; its status (Missing
+Compliance, Invalid Binary, Not Available for Testing and Expired all block testing); the build is in
+your internal group; and the tester is an App Store Connect user on the team, in that group, who has
+accepted the invitation in the TestFlight app. A wrong Apple ID is one cause among several. How an
+upload failure shows on GitHub is
 untested here, since none happened; expect the archive check to pass and the workflow status to
 fail.
 
@@ -710,8 +719,9 @@ fail.
 
 - **Xcode Cloud:** Apple Developer Program membership includes 25 compute hours per month. Apple
   sells larger monthly plans (100, 250, 1,000 and 10,000 hours), and unused hours don't roll over.
-  At 7–17 minutes per archive, 25 hours is roughly 90–210 builds a month. Adding a Test action to
-  every request is what eats them.
+  Elapsed build time isn't what Apple counts: it reports usage separately, and the two differ. To
+  budget, read your actual usage in App Store Connect or the Apple Developer app rather than
+  multiplying build times. Adding a Test action to every request adds to it.
 - **GitHub:** nothing. No Actions minutes, no runners, no secrets.
 - **Your Mac:** nothing after the one-time setup.
 
@@ -791,6 +801,11 @@ The [upload validation settings](#signing-and-xcode-project-settings) carry over
   — `CI_PRIMARY_REPOSITORY_PATH`, `CI_BRANCH`, `CI_BUILD_NUMBER`, `CI_WORKFLOW` and the rest.
 - Apple, [Get started with Xcode Cloud](https://developer.apple.com/xcode-cloud/get-started/) —
   included compute hours and plans.
+- Apple, [Reviewing Xcode Cloud usage data](https://developer.apple.com/documentation/xcode/reviewing-xcode-cloud-usage-data)
+  — where usage is reported, and why it differs from elapsed build time.
+- Apple, [App build statuses](https://developer.apple.com/help/app-store-connect/reference/app-uploads/app-build-statuses)
+  and [Add internal testers](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers)
+  — why a build can be uploaded but not testable.
 - GitHub, REST API: [check runs](https://docs.github.com/en/rest/checks/runs) and
   [commit statuses](https://docs.github.com/en/rest/commits/statuses).
 - [The earlier GitHub Actions + fastlane flow](./github-to-testflight-fastlane.md) — history, and
